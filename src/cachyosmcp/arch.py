@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +33,39 @@ def _passwordless_sudo() -> bool:
     return run(["sudo", "-n", "true"], timeout=5).get("rc") == 0
 
 
+def _gui_askpass() -> str | None:
+    """Path to a GUI password prompt (askpass), if a graphical session exists.
+
+    Lets the gated write tools elevate via ``sudo -A``: the user gets a desktop
+    popup for their password instead of having to run the command by hand.
+    Honours an explicit ``SUDO_ASKPASS`` first, then probes common helpers.
+    """
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return None
+    candidates = [
+        os.environ.get("SUDO_ASKPASS"),
+        "ksshaskpass",                    # KDE / Plasma
+        "lxqt-openssh-askpass",           # LXQt
+        "/usr/lib/seahorse/ssh-askpass",  # GNOME
+        "x11-ssh-askpass",
+        "ssh-askpass",
+    ]
+    for cand in candidates:
+        if not cand:
+            continue
+        path = shutil.which(cand) or (cand if os.path.exists(cand) else None)
+        if path:
+            return path
+    return None
+
+
 def _privileged(cmd: list[str], *, timeout: float = 600.0,
                 execute: bool = True) -> dict[str, Any]:
-    """Run a root command via passwordless sudo, or return it for manual run."""
+    """Run a root command, elevating via the best available method.
+
+    Order: passwordless sudo → ``sudo -A`` with a GUI askpass popup → return
+    the command for manual run. Package *removal* (execute=False) is never run.
+    """
     gate = require_actions()
     if gate:
         return gate
@@ -44,12 +75,52 @@ def _privileged(cmd: list[str], *, timeout: float = 600.0,
                 "hint": "removal is never auto-run; execute it yourself if intended"}
     if _passwordless_sudo():
         res = run(["sudo", "-n", *cmd], timeout=timeout)
-        return {"executed": True, "command": shown, "rc": res.get("rc"),
+        return {"executed": True, "command": shown, "method": "passwordless",
+                "rc": res.get("rc"),
                 "output": (res["stdout"] or res.get("stderr"))[-4000:]}
+    askpass = _gui_askpass()
+    if askpass:
+        res = run(["sudo", "-A", *cmd], timeout=timeout,
+                  env={"SUDO_ASKPASS": askpass})
+        rc = res.get("rc")
+        result = {"executed": True, "command": shown, "method": "askpass",
+                  "rc": rc, "output": (res["stdout"] or res.get("stderr"))[-4000:]}
+        if rc != 0:
+            result["hint"] = ("non-zero exit — password cancelled/wrong or the "
+                              "command itself failed; check rc/output.")
+        return result
     return {"executed": False, "command": shown,
-            "hint": "passwordless sudo not configured. Run this command "
-                    "yourself (in Claude Code: prefix with '!'), or add a "
-                    "NOPASSWD sudoers rule for pacman."}
+            "hint": "passwordless sudo not configured and no GUI askpass found. "
+                    "Run this command yourself (in Claude Code: prefix with "
+                    "'!'), or add a NOPASSWD sudoers rule for pacman."}
+
+
+def _paru_run(cmd: list[str], *, timeout: float = 1800.0) -> dict[str, Any]:
+    """Run a paru command, elevating its internal sudo via a GUI askpass popup.
+
+    paru builds as the user and only shells out to ``sudo`` for the pacman
+    step; ``--sudoflags -A`` + SUDO_ASKPASS routes that through the desktop
+    prompt. Falls back to returning the command if no graphical session.
+    """
+    if _passwordless_sudo():
+        res = run(cmd, timeout=timeout)
+        return {"executed": True, "command": " ".join(cmd),
+                "method": "passwordless", "rc": res.get("rc"),
+                "output": (res["stdout"] or res.get("stderr"))[-4000:]}
+    askpass = _gui_askpass()
+    if askpass:
+        full = [cmd[0], "--sudoflags", "-A", *cmd[1:]]
+        res = run(full, timeout=timeout, env={"SUDO_ASKPASS": askpass})
+        rc = res.get("rc")
+        result = {"executed": True, "command": " ".join(full),
+                  "method": "askpass", "rc": rc,
+                  "output": (res["stdout"] or res.get("stderr"))[-4000:]}
+        if rc != 0:
+            result["hint"] = ("non-zero exit — password cancelled/wrong or the "
+                              "build/install failed; check rc/output.")
+        return result
+    return {"executed": False, "command": " ".join(cmd),
+            "hint": "run this yourself; paru will prompt for sudo"}
 
 
 # --------------------------------------------------------------------------
@@ -349,14 +420,7 @@ def register(mcp) -> None:  # noqa: C901
             gate = require_actions()
             if gate:
                 return gate
-            cmd = ["paru", "-Syu", "--noconfirm"]
-            if _passwordless_sudo():
-                res = run(cmd, timeout=1800)
-                return {"executed": True, "command": " ".join(cmd),
-                        "rc": res.get("rc"),
-                        "output": (res["stdout"] or res.get("stderr"))[-4000:]}
-            return {"executed": False, "command": " ".join(cmd),
-                    "hint": "run this yourself; paru will prompt for sudo"}
+            return _paru_run(["paru", "-Syu", "--noconfirm"], timeout=1800)
         flags = "-Syu" if refresh else "-Su"
         return _privileged(["pacman", flags, "--noconfirm"], timeout=1800)
 
@@ -376,14 +440,8 @@ def register(mcp) -> None:  # noqa: C901
             return gate
         if not have("paru"):
             return {"error": "paru not installed"}
-        cmd = ["paru", "-S", "--needed", "--noconfirm", name]
-        if _passwordless_sudo():
-            res = run(cmd, timeout=1800)
-            return {"executed": True, "command": " ".join(cmd),
-                    "rc": res.get("rc"),
-                    "output": (res["stdout"] or res.get("stderr"))[-4000:]}
-        return {"executed": False, "command": " ".join(cmd),
-                "hint": "run this yourself; paru will prompt for sudo & build"}
+        return _paru_run(["paru", "-S", "--needed", "--noconfirm", name],
+                         timeout=1800)
 
     @mcp.tool()
     def remove_packages(names: str, recursive: bool = True) -> dict[str, Any]:

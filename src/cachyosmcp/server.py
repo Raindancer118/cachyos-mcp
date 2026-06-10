@@ -15,8 +15,10 @@ hallucinated package names; then get_package_info / get_aur_info /
 get_package_dependencies before installing. check_updates is read-only.
 
 Updates/installs (system_update, install_packages, install_aur_package) need
-SYSCONTROL_ALLOW_ACTIONS=1; they run via passwordless sudo if available, else
-return the exact command to run. Package removal only ever returns a command.
+SYSCONTROL_ALLOW_ACTIONS=1; they elevate via passwordless sudo if available,
+else via a GUI askpass popup (sudo -A, e.g. ksshaskpass) on a graphical
+session, else return the exact command to run. Package removal only ever
+returns a command.
 
 Also available here: all network tools (get_network_status, dns_query,
 port_scan, ...) and all sysprobe tools (sensors, journalctl, brightness,
